@@ -1,0 +1,138 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 yzddmr6
+# Copyright (c) 2026 Erhai MultiBoot contributors
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos (boot/installer/init, adapted)
+export PATH=/bin:/usr/bin LC_ALL=C.UTF-8 HOME=/run
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
+mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel /dev/shm
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /dev/shm
+mkdir -p /run/erhai
+exec </dev/console >/dev/console 2>&1
+echo ""
+echo "====================================================="
+echo "  Erhai MultiBoot Manager (OnePlus Pad 2 Pro)"
+echo "  Waiting for internal storage and display..."
+echo "====================================================="
+. /etc/installer-board
+
+# Session idle timeout: keeps the tablet from sitting awake forever if left unattended.
+installer-mark
+(
+    while sleep 10; do
+        read -r up _ </proc/uptime; read -r last </run/installer-active || last=
+        [ -e /run/installer-hold ] || [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || break
+    done
+    sync
+    if [ -e /run/installer-host ] || ! pidof erhai-multiboot-ui >/dev/null; then
+        reboot-bootloader
+    fi
+    reboot -f
+) &
+
+# Feed the Gunyah watchdog when exposed.
+for wd in /sys/class/watchdog/watchdog*; do
+    [ -f "$wd/identity" ] || continue
+    if [ "$(cat "$wd/identity")" = 'Gunyah Watchdog' ]; then
+        watchdog -T 30 -t 5 "/dev/${wd##*/}"
+    fi
+done
+
+if grep -q 'androidboot\.' /proc/cmdline; then
+    cat /proc/cmdline >/run/erhai/abl-cmdline
+else
+    tr -d '\000' </proc/device-tree/chosen/erhai,abl-bootargs >/run/erhai/abl-cmdline 2>/dev/null || :
+fi
+
+# Launch the LVGL Splash + Manager UI as soon as the real DRM framebuffer is ready (not simpledrm),
+# in parallel with UFS probing, so post-DRM kernel log spam is immediately replaced by the Splash screen.
+(
+    t=0
+    while [ "$t" -lt 80 ]; do
+        if [ -e /dev/fb0 ]; then
+            fbname=$(cat /sys/class/graphics/fb0/name 2>/dev/null || :)
+            case "$fbname" in
+                simple*|'') ;;
+                *) break ;;
+            esac
+            [ "$t" -ge 35 ] && break
+        fi
+        t=$((t+1))
+        usleep 100000 2>/dev/null || sleep 1
+    done
+    if [ -f /opt/erhai-multiboot/manager/mb_server.py ] && [ -x /bin/erhai-multiboot-ui ]; then
+        exec python3 /opt/erhai-multiboot/manager/mb_server.py \
+            --ui /bin/erhai-multiboot-ui \
+            --font /opt/erhai/ui/NotoSansCJKsc-Regular.otf \
+            </dev/null >/run/erhai/multiboot.log 2>&1
+    fi
+) &
+
+has_partitions() {
+    for name; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
+}
+i=0
+until has_partitions super persist boot_a init_boot_a vendor_boot_a; do
+    i=$((i+1)); [ "$i" -lt 300 ] || break
+    usleep 200000 2>/dev/null || sleep 1
+done
+for entry in /sys/class/block/*/uevent; do
+    name=$(sed -n 's/^PARTNAME=//p' "$entry")
+    dev=$(sed -n 's/^DEVNAME=//p' "$entry")
+    [ -z "$name" ] || ln -s "/dev/$dev" "/dev/disk/by-partlabel/$name"
+done
+disk=$(readlink /dev/disk/by-partlabel/super)
+disk=${disk%%[0-9]*}
+for n in '' $(seq 128); do ln -s "$disk$n" "$DISK$n"; done
+blockdev --setro "$DISK"
+touch /run/erhai/storage-ready
+
+# Wait for USB controller before bringing up ConfigFS gadget.
+i=0
+until [ -e /sys/class/udc/* ] || [ "$i" -ge 60 ]; do
+    i=$((i+1)); sleep 1
+done
+
+# Composite USB ConfigFS gadget: CDC-ACM (host helper/debug) + CDC-NCM (driverless Web File Manager).
+mount -t configfs configfs /sys/kernel/config
+g=/sys/kernel/config/usb_gadget/erhai-multiboot
+mkdir -p "$g"
+echo "$USB_VENDOR" >"$g/idVendor"
+echo "$USB_PRODUCT" >"$g/idProduct"
+echo 0xEF >"$g/bDeviceClass"
+echo 0x02 >"$g/bDeviceSubClass"
+echo 0x01 >"$g/bDeviceProtocol"
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409"
+serial=$(tr ' ' '\n' </run/erhai/abl-cmdline | sed -n 's/^\(oplusboot.serialno\|androidboot.serialno\)=//p' | head -n 1)
+echo "${serial:-erhai0001}" >"$g/strings/0x409/serialnumber"
+echo 'Erhai MultiBoot Manager' >"$g/strings/0x409/product"
+echo 'Linux USB gadget' >"$g/strings/0x409/manufacturer"
+echo 'MultiBoot ACM+NCM' >"$g/configs/c.1/strings/0x409/configuration"
+echo 100 >"$g/configs/c.1/MaxPower"
+
+mkdir "$g/functions/acm.GS0"
+ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
+# Prepare ncm.usb0 function, but do NOT attach it to configs/c.1 until the user opens USB Web Transfer.
+if mkdir "$g/functions/ncm.usb0" 2>/dev/null; then
+    echo '02:45:72:68:61:01' >"$g/functions/ncm.usb0/dev_addr" 2>/dev/null || :
+    echo '02:45:72:68:61:02' >"$g/functions/ncm.usb0/host_addr" 2>/dev/null || :
+fi
+
+# Wait for Type-C orientation before binding UDC (prevents SuperSpeed re-enumeration).
+i=0
+until [ -e /sys/class/typec/port0-partner ] || [ "$i" -ge 15 ]; do
+    i=$((i+1)); sleep 1
+done
+set -- /sys/class/udc/*
+echo "${1##*/}" >"$g/UDC"
+
+# Keep ACM command channel alive for host debugging / recovery scripts.
+while :; do
+    { stty raw -echo; installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    sleep 1
+done

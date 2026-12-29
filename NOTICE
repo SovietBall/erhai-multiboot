@@ -1,0 +1,33 @@
+Erhai MultiBoot Manager
+=======================
+
+Created by SovietBall (https://github.com/SovietBall) in collaboration with
+Google Gemini / Antigravity.
+
+This project is an independent companion toolset for the OnePlus Pad 2 Pro
+(erhai / OPD2413). It builds on and integrates with the upstream community
+project `onepluspad-2pro-macos` by yzddmr6:
+
+- **onepluspad-2pro-macos**
+  Copyright (c) 2026 yzddmr6
+  https://github.com/yzddmr6/onepluspad-2pro-macos
+  License: BSD-2-Clause-Patent (and GPL-2.0-only for `boot/installer/init`)
+  Adapted components in this repository:
+  - `manager/ui/{main.c,ui.h,lv_conf.h,ui.c,build.py}` (adapted from `boot/installer/ui/`)
+  - `manager/init` (adapted from `boot/installer/init`, GPL-2.0-only)
+  - Stage 0 handoff constants and SHNGDATA/PersistOverlay format compatibility
+
+Third-Party Components Built by `manager/ui/build.py`
+-----------------------------------------------------
+
+- **LVGL v9.6.1-lite**
+  https://github.com/lvgl/lvgl
+  License: MIT License
+
+- **cJSON**
+  https://github.com/DaveGamble/cJSON
+  License: MIT License
+
+- **Noto Sans CJK SC** (reused at runtime from base installer image)
+  https://github.com/notofonts/noto-cjk
+  License: SIL Open Font License 1.1
