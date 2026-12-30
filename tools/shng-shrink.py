@@ -72,6 +72,17 @@ def min_partition_bytes(pages):
     return (raw + UFS_ALIGN - 1) // UFS_ALIGN * UFS_ALIGN
 
 
+def max_logical_bytes_for_partition(part_bytes):
+    """Largest whole-MiB logical_bytes that fits cleanly inside a UFS partition of PART_BYTES."""
+    avail_blocks = part_bytes // PAGE
+    if avail_blocks <= 512:
+        return 0
+    pages = ((avail_blocks - 1 - bitmap_blocks(avail_blocks)) // 256) * 256
+    while pages > 0 and (1 + bitmap_blocks(pages) + pages) > avail_blocks:
+        pages -= 256
+    return pages * PAGE
+
+
 def empty_seed_hash(logical_bytes):
     """Matches image/packed_ramdisk.py logical_hash(logical_bytes, []) and NativeRamBlock SeedDisk.h."""
     if logical_bytes > PLAIN_HASH_LIMIT:
@@ -114,6 +125,10 @@ def bit_get(bitmap, page):
 
 def bit_set(bitmap, page):
     bitmap[page >> 3] |= 1 << (page & 7)
+
+
+def bit_clear(bitmap, page):
+    bitmap[page >> 3] &= ~(1 << (page & 7))
 
 
 class StoreView:
@@ -355,8 +370,13 @@ def cmd_inspect(args):
     return 0
 
 
-def cmd_shrink(args):
-    res = open_and_inspect(args.target)
+def shrink_store(target, new_size_mib, esp=None, journal=None, execute=False, allow_small_test=False, progress_cb=None):
+    def report(pct, msg):
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    report(2, '正在校验 SHNGDATA 与 APFS 容器…')
+    res = open_and_inspect(target)
     st = res['store']
     mp = res['main_part']
     apfs = res['apfs']
@@ -364,12 +384,11 @@ def cmd_shrink(args):
     old_logical = st['logical_bytes']
     old_bb = res['bitmap_blocks']
 
-    new_logical = args.new_size_mib * MIB
-    min_floor = 64 * MIB if args.allow_small_test else 24 * GIB
+    new_logical = new_size_mib * MIB
+    min_floor = 64 * MIB if allow_small_test else 24 * GIB
     need(new_logical >= min_floor, f'--new-size-mib must be at least {min_floor // MIB} MiB')
     need(new_logical < old_logical, f'new size ({new_logical // MIB} MiB) must be smaller than current ({old_logical // MIB} MiB)')
 
-    # Verify every inner GPT partition and APFS container ends at least 1 MiB before new_logical (leaving room for backup GPT).
     max_part_end = max(p['end_bytes'] for p in res['gpt']['parts'])
     apfs_end = mp['start_bytes'] + apfs['bytes']
     need(apfs_end <= mp['end_bytes'],
@@ -387,35 +406,36 @@ def cmd_shrink(args):
     need(delta >= 0, 'internal error: new bitmap larger than old')
     new_part_bytes = min_partition_bytes(new_pages)
 
-    print(f'Plan for {args.target}:')
+    plan = dict(
+        old_pages=old_pages, new_pages=new_pages, old_bb=old_bb, new_bb=new_bb,
+        old_logical=old_logical, new_logical=new_logical,
+        old_part_bytes=res['dev_size'], new_part_bytes=new_part_bytes, delta=delta,
+    )
+    print(f'Plan for {target}:')
     print(f'  Logical disk:  {old_logical // MIB} MiB ({old_pages} pages) -> {new_logical // MIB} MiB ({new_pages} pages)')
     print(f'  Bitmap blocks: {old_bb} -> {new_bb} (shift left by {delta} blocks = {delta * PAGE // 1024} KiB)')
     print(f'  UFS partition: {res["dev_size"] // MIB} MiB -> {new_part_bytes // MIB} MiB '
           f'(frees {(res["dev_size"] - new_part_bytes) / GIB:.2f} GiB at tail)')
-    if not args.execute:
+    if not execute:
         print('Dry run only (nothing written). Re-run with --execute to apply.')
-        return 0
+        return plan
 
-    fd = os.open(args.target, os.O_RDWR)
+    fd = os.open(target, os.O_RDWR)
     try:
         old_header = os.pread(fd, PAGE, 0)
         old_bitmap = bytearray(os.pread(fd, old_bb * PAGE, PAGE))
 
-        if args.journal:
-            jdir = Path(args.journal)
+        if journal:
+            report(5, '正在备份 SHNGDATA 头部与位图…')
+            jdir = Path(journal)
             jdir.mkdir(parents=True, exist_ok=True)
             (jdir / 'shng-backup-header.bin').write_bytes(old_header)
             (jdir / 'shng-backup-bitmap.bin').write_bytes(old_bitmap)
-            (jdir / 'shng-plan.json').write_text(json.dumps(dict(
-                old_pages=old_pages, new_pages=new_pages, old_bb=old_bb, new_bb=new_bb,
-                old_logical=old_logical, new_logical=new_logical,
-            ), indent=2) + '\n', encoding='utf-8')
+            (jdir / 'shng-plan.json').write_text(json.dumps(dict(op='shrink', **plan), indent=2) + '\n', encoding='utf-8')
             print(f'Saved pre-shrink header+bitmap backup to {jdir}')
 
-        # Step 1: Prepare new virtual GPT pages (primary + new backup at end of new_logical).
         gpt_pages = build_new_virtual_gpt_pages(res['gpt'], new_logical)
 
-        # Build new bitmap from old_bitmap[0..new_pages) + newly written GPT pages.
         new_bitmap = bytearray(new_bb * PAGE)
         full_bytes = new_pages // 8
         new_bitmap[:full_bytes] = old_bitmap[:full_bytes]
@@ -426,10 +446,10 @@ def cmd_shrink(args):
             need(0 <= pg < new_pages, f'new GPT page {pg} out of range')
             bit_set(new_bitmap, pg)
 
-        # Step 2: Forward-sweep compact all present pages if bitmap shrunk (delta > 0).
-        # Because new_phys(i) = old_phys(i) - delta < old_phys(i), sweeping i=0..new_pages-1 never clobbers unread pages.
         moved = 0
         if delta > 0:
+            total_present = max(1, st['present'])
+            last_pct = 5
             i = 0
             while i < new_pages:
                 if not bit_get(old_bitmap, i) or i in gpt_pages:
@@ -444,20 +464,22 @@ def cmd_shrink(args):
                 written = os.pwrite(fd, buf, (1 + new_bb + run_start) * PAGE)
                 need(written == len(buf), f'short write during compaction at page {run_start}')
                 moved += count
+                pct = 6 + min(79, int(moved * 79 / total_present))
+                if pct > last_pct:
+                    last_pct = pct
+                    report(pct, f'正在前向紧缩 SHNGDATA 数据页 ({moved * PAGE / GIB:.1f} GiB)…')
 
-        # Step 3: Write the updated inner virtual GPT pages at their new physical locations.
+        report(87, '正在写入新虚拟 GPT 与位图…')
         for pg, data in sorted(gpt_pages.items()):
             written = os.pwrite(fd, data, (1 + new_bb + pg) * PAGE)
             need(written == PAGE, f'short write writing GPT page {pg}')
-
         os.fsync(fd)
 
-        # Step 4: Write the new presence bitmap (blocks 1 .. new_bb) and sync.
         written = os.pwrite(fd, new_bitmap, PAGE)
         need(written == len(new_bitmap), 'short write writing new bitmap')
         os.fsync(fd)
 
-        # Step 5: Write the new SHNGDATA Block 0 header and sync.
+        report(91, '正在更新 SHNGDATA 头部并落盘…')
         present_count = sum(b.bit_count() for b in new_bitmap)
         new_header = encode_store_header(new_pages, st['generation'] + 1, present_count, st['flags'])
         written = os.pwrite(fd, new_header, 0)
@@ -466,18 +488,171 @@ def cmd_shrink(args):
     finally:
         os.close(fd)
 
-    # Step 6: Full read-back verification.
-    verified = open_and_inspect(args.target)
+    report(94, '正在回读校验 SHNGDATA 与 APFS…')
+    verified = open_and_inspect(target)
     need(verified['store']['pages'] == new_pages, 'post-shrink page count mismatch')
     need(verified['apfs']['block_count'] == apfs['block_count'], 'post-shrink APFS container check mismatch')
     print(f'SHNGDATA shrink complete and verified! (compacted {moved} pages, {present_count} present pages)')
 
-    if args.esp:
-        patch_esp_metadata(args.esp, new_logical, new_container_bytes=mp['end_bytes'] - mp['start_bytes'],
+    if esp:
+        report(96, '正在同步修补 BOOT.BIN 与 VERSION…')
+        patch_esp_metadata(esp, new_logical, new_container_bytes=mp['end_bytes'] - mp['start_bytes'],
                            old_logical_bytes=old_logical)
 
     print(f'You can now shrink the UFS `macos` partition to {new_part_bytes // UFS_SECTOR} 4K-sectors '
           f'({new_part_bytes // MIB} MiB) and create Linux/Windows partitions in the freed tail.')
+    return plan
+
+
+def grow_store(target, new_size_mib=None, esp=None, journal=None, execute=False, allow_small_test=False, progress_cb=None):
+    """Expand an existing SHNGDATA store in place to fill an already-expanded UFS `macos` partition."""
+    def report(pct, msg):
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    report(4, '正在校验扩展后的 macos 分区与 SHNGDATA…')
+    res = open_and_inspect(target)
+    st = res['store']
+    mp = res['main_part']
+    apfs = res['apfs']
+    old_pages = st['pages']
+    old_logical = st['logical_bytes']
+    old_bb = res['bitmap_blocks']
+    dev_size = res['dev_size']
+
+    max_logical = max_logical_bytes_for_partition(dev_size)
+    new_logical = max_logical if new_size_mib is None else (new_size_mib * MIB)
+    need(new_logical > old_logical,
+         f'target size ({new_logical // MIB} MiB) must be larger than current ({old_logical // MIB} MiB)')
+    new_pages = new_logical // PAGE
+    new_bb = bitmap_blocks(new_pages)
+    need((1 + new_bb + new_pages) * PAGE <= dev_size,
+         f'target logical size ({new_logical // MIB} MiB) exceeds current partition size ({dev_size // MIB} MiB); expand UFS partition first')
+    need(apfs['block0_count'] == apfs['block_count'],
+         f'APFS block 0 count ({apfs["block0_count"]}) != latest checkpoint count ({apfs["block_count"]}); '
+         'shut down macOS cleanly before growing')
+
+    max_part_end = max(p['end_bytes'] for p in res['gpt']['parts'])
+    old_sectors = old_logical // SECTOR
+    old_bak_start_pg = ((old_sectors - 33) * SECTOR) // PAGE
+    need(old_bak_start_pg * PAGE >= max_part_end, 'old backup GPT overlaps inner partition')
+
+    delta = new_bb - old_bb
+    need(delta >= 0, 'internal error: grown bitmap smaller than old')
+
+    plan = dict(
+        old_pages=old_pages, new_pages=new_pages, old_bb=old_bb, new_bb=new_bb,
+        old_logical=old_logical, new_logical=new_logical, dev_size=dev_size, delta=delta,
+    )
+    print(f'Grow plan for {target}:')
+    print(f'  Logical disk:  {old_logical // MIB} MiB ({old_pages} pages) -> {new_logical // MIB} MiB ({new_pages} pages)')
+    print(f'  Bitmap blocks: {old_bb} -> {new_bb} (shift right by {delta} blocks = {delta * PAGE // 1024} KiB)')
+    if not execute:
+        print('Dry run only (nothing written). Re-run with --execute to apply.')
+        return plan
+
+    fd = os.open(target, os.O_RDWR)
+    try:
+        old_header = os.pread(fd, PAGE, 0)
+        old_bitmap = bytearray(os.pread(fd, old_bb * PAGE, PAGE))
+
+        if journal:
+            report(7, '正在备份 SHNGDATA 头部与位图…')
+            jdir = Path(journal)
+            jdir.mkdir(parents=True, exist_ok=True)
+            (jdir / 'shng-backup-header.bin').write_bytes(old_header)
+            (jdir / 'shng-backup-bitmap.bin').write_bytes(old_bitmap)
+            (jdir / 'shng-plan.json').write_text(json.dumps(dict(op='grow', **plan), indent=2) + '\n', encoding='utf-8')
+            print(f'Saved pre-grow header+bitmap backup to {jdir}')
+
+        gpt_pages = build_new_virtual_gpt_pages(res['gpt'], new_logical)
+
+        # New bitmap inherits old_bitmap[0..old_bak_start_pg), clears stale old backup GPT pages, sets new GPT pages.
+        new_bitmap = bytearray(new_bb * PAGE)
+        new_bitmap[:len(old_bitmap)] = old_bitmap
+        for pg in range(old_bak_start_pg, old_pages):
+            bit_clear(new_bitmap, pg)
+        for pg in gpt_pages:
+            need(0 <= pg < new_pages, f'new GPT page {pg} out of range')
+            bit_set(new_bitmap, pg)
+
+        # Step 1: Backward-sweep shift all present pages right by `delta` blocks (never clobbers unread lower pages!).
+        moved = 0
+        if delta > 0:
+            total_present = max(1, st['present'])
+            last_pct = 8
+            i = old_bak_start_pg - 1
+            while i >= 0:
+                if not bit_get(old_bitmap, i) or i in gpt_pages:
+                    i -= 1
+                    continue
+                run_end = i + 1
+                while i >= 0 and (run_end - i) <= BATCH_PAGES and bit_get(old_bitmap, i) and i not in gpt_pages:
+                    i -= 1
+                run_start = i + 1
+                count = run_end - run_start
+                buf = os.pread(fd, count * PAGE, (1 + old_bb + run_start) * PAGE)
+                need(len(buf) == count * PAGE, f'short read during expansion at page {run_start}')
+                written = os.pwrite(fd, buf, (1 + new_bb + run_start) * PAGE)
+                need(written == len(buf), f'short write during expansion at page {run_start}')
+                moved += count
+                pct = 8 + min(79, int(moved * 79 / total_present))
+                if pct > last_pct:
+                    last_pct = pct
+                    report(pct, f'正在后向迁移 SHNGDATA 数据页 ({moved * PAGE / GIB:.1f} GiB)…')
+
+        # Step 2: Write updated primary + new tail backup virtual GPT pages and sync.
+        report(89, '正在写入新虚拟 GPT 与位图…')
+        for pg, data in sorted(gpt_pages.items()):
+            written = os.pwrite(fd, data, (1 + new_bb + pg) * PAGE)
+            need(written == PAGE, f'short write writing GPT page {pg}')
+        os.fsync(fd)
+
+        # Step 3: Write expanded presence bitmap and sync.
+        written = os.pwrite(fd, new_bitmap, PAGE)
+        need(written == len(new_bitmap), 'short write writing grown bitmap')
+        os.fsync(fd)
+
+        # Step 4: Write new Block 0 header and sync.
+        report(93, '正在更新 SHNGDATA 头部并落盘…')
+        present_count = sum(b.bit_count() for b in new_bitmap)
+        new_header = encode_store_header(new_pages, st['generation'] + 1, present_count, st['flags'])
+        written = os.pwrite(fd, new_header, 0)
+        need(written == PAGE, 'short write writing grown SHNGDATA header')
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    # Step 5: Read-back verification.
+    report(96, '正在回读校验 SHNGDATA 与 APFS…')
+    verified = open_and_inspect(target)
+    need(verified['store']['pages'] == new_pages, 'post-grow page count mismatch')
+    need(verified['apfs']['block_count'] == apfs['block_count'], 'post-grow APFS container check mismatch')
+    print(f'SHNGDATA grow complete and verified! (shifted {moved} pages, {present_count} present pages)')
+
+    if esp:
+        report(98, '正在同步修补 BOOT.BIN 与 VERSION…')
+        patch_esp_metadata(esp, new_logical, new_container_bytes=None, old_logical_bytes=old_logical)
+
+    print('Boot macOS and run `sudo diskutil apfs resizeContainer disk2s2 0` to expand APFS into the new free space.')
+    return plan
+
+
+def cmd_shrink(args):
+    shrink_store(
+        args.target, args.new_size_mib,
+        esp=args.esp, journal=args.journal,
+        execute=args.execute, allow_small_test=args.allow_small_test,
+    )
+    return 0
+
+
+def cmd_grow(args):
+    grow_store(
+        args.target, new_size_mib=args.new_size_mib,
+        esp=args.esp, journal=args.journal,
+        execute=args.execute, allow_small_test=args.allow_small_test,
+    )
     return 0
 
 
@@ -502,6 +677,14 @@ def main():
     sh.add_argument('--execute', action='store_true', help='actually perform writes (default is dry-run)')
     sh.add_argument('--allow-small-test', action='store_true', help=argparse.SUPPRESS)
 
+    gr = sub.add_parser('grow', help='grow SHNGDATA store in place into an expanded UFS macos partition')
+    gr.add_argument('target', type=Path, help='macos partition block device or raw store image')
+    gr.add_argument('--new-size-mib', type=int, help='target logical disk size in whole MiB (default: fill partition)')
+    gr.add_argument('--esp', type=Path, help='mounted macos_esp root to patch BOOT.BIN / VERSION')
+    gr.add_argument('--journal', type=Path, help='directory to back up old header+bitmap before writing')
+    gr.add_argument('--execute', action='store_true', help='actually perform writes (default is dry-run)')
+    gr.add_argument('--allow-small-test', action='store_true', help=argparse.SUPPRESS)
+
     pe = sub.add_parser('patch-esp', help='patch BOOT.BIN / VERSION / disk.json on a mounted macos_esp')
     pe.add_argument('--esp', type=Path, required=True)
     pe.add_argument('--logical-bytes', type=int, required=True)
@@ -509,7 +692,7 @@ def main():
 
     args = p.parse_args()
     try:
-        return {'inspect': cmd_inspect, 'shrink': cmd_shrink, 'patch-esp': cmd_patch_esp}[args.cmd](args)
+        return {'inspect': cmd_inspect, 'shrink': cmd_shrink, 'grow': cmd_grow, 'patch-esp': cmd_patch_esp}[args.cmd](args)
     except ValueError as err:
         print(f'error: {err}', file=sys.stderr)
         return 1

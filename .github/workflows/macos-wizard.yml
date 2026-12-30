@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Build SHNGDATA Wizard (macOS ARM64)
+
+on:
+  push:
+    paths:
+      - 'macos/SHNGDATAWizard/**'
+      - '.github/workflows/macos-wizard.yml'
+  workflow_dispatch:
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build SHNGDATA Wizard.app & DMG
+        run: |
+          chmod +x macos/SHNGDATAWizard/build.sh
+          BUILD_DMG=1 macos/SHNGDATAWizard/build.sh dist
+          ls -lh dist/
+      - name: Upload macOS ARM64 DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHNGDATA-Wizard-arm64
+          path: dist/SHNGDATA-Wizard-*.dmg

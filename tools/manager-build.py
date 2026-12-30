@@ -186,7 +186,7 @@ def overlay_cpio(base_entries, overlays):
     return bytes(out)
 
 
-def collect_overlays(ui_bin, stage0_bin, slotboot_efi):
+def collect_overlays(ui_bin, ntfs_bin, mkntfs_bin, wimlib_bin, sevenz_bin, stage0_bin, slotboot_efi):
     overlays = []
     dirs = [
         'opt/erhai-multiboot',
@@ -199,10 +199,17 @@ def collect_overlays(ui_bin, stage0_bin, slotboot_efi):
     files = [
         ('init', 0o100755, ROOT / 'manager/init'),
         ('bin/erhai-multiboot-ui', 0o100755, ui_bin),
+        ('bin/erhai-ntfs', 0o100755, ntfs_bin),
+        ('bin/mkntfs', 0o100755, mkntfs_bin),
+        ('bin/wimlib-imagex', 0o100755, wimlib_bin),
+        ('bin/7zzs', 0o100755, sevenz_bin),
         ('opt/erhai-multiboot/stage0-multi.bin', 0o100644, stage0_bin),
         ('opt/erhai-multiboot/slotboot.efi', 0o100644, slotboot_efi),
         ('opt/erhai-multiboot/manager/mb_server.py', 0o100755, ROOT / 'manager/mb_server.py'),
         ('opt/erhai-multiboot/manager/usb_web.py', 0o100644, ROOT / 'manager/usb_web.py'),
+        ('opt/erhai-multiboot/manager/usb_block.py', 0o100644, ROOT / 'manager/usb_block.py'),
+        ('opt/erhai-multiboot/manager/part_mgr.py', 0o100644, ROOT / 'manager/part_mgr.py'),
+        ('opt/erhai-multiboot/manager/win_deploy.py', 0o100644, ROOT / 'manager/win_deploy.py'),
         ('opt/erhai-multiboot/tools/boot-pack.py', 0o100755, ROOT / 'tools/boot-pack.py'),
         ('opt/erhai-multiboot/tools/menu-ctl.py', 0o100755, ROOT / 'tools/menu-ctl.py'),
         ('opt/erhai-multiboot/tools/shng-shrink.py', 0o100755, ROOT / 'tools/shng-shrink.py'),
@@ -218,6 +225,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--base-installer', type=Path, required=True, help='upstream 1.0.1 installer.img')
     p.add_argument('--ui-bin', type=Path, default=ROOT / 'out/ui/erhai-multiboot-ui')
+    p.add_argument('--ntfs-bin', type=Path, default=ROOT / 'out/ntfs/erhai-ntfs')
+    p.add_argument('--mkntfs-bin', type=Path, default=ROOT / 'out/ntfs/mkntfs')
+    p.add_argument('--wimlib-bin', type=Path, default=ROOT / 'out/windeploy/wimlib-imagex')
+    p.add_argument('--sevenz-bin', type=Path, default=ROOT / 'out/windeploy/7zzs')
     p.add_argument('--stage0', type=Path, default=ROOT / 'out/stage0-multi.bin')
     p.add_argument('--slotboot', type=Path, default=ROOT / 'out/slotboot.efi')
     p.add_argument('--outdir', type=Path, default=ROOT / 'out')
@@ -229,7 +240,10 @@ def main():
     base_entries = parse_cpio_newc(raw_cpio)
     print(f'  Base kernel: {len(meta["kernel"])} B, DTB: {len(meta["dtb"])} B, cpio entries: {len(base_entries)}')
 
-    overlays = collect_overlays(args.ui_bin, args.stage0, args.slotboot)
+    overlays = collect_overlays(
+        args.ui_bin, args.ntfs_bin, args.mkntfs_bin, args.wimlib_bin, args.sevenz_bin,
+        args.stage0, args.slotboot,
+    )
 
     # Also build standalone overlay.cpio.xz so the tablet can self-install/update into macos_esp
     # by concatenating base initramfs.img + uncompressed overlay.cpio without recursion.

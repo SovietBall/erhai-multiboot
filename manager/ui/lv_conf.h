@@ -19,6 +19,7 @@
 #define LV_FONT_MONTSERRAT_14 1
 #define LV_USE_TINY_TTF 1
 #define LV_TINY_TTF_FILE_SUPPORT 0
+#define LV_USE_QRCODE 1
 /* Glyph bitmaps at 3392x2400 are large; keep every glyph the screens use cached. */
 #define LV_TINY_TTF_CACHE_GLYPH_CNT 512
 #define LV_TINY_TTF_CACHE_KERNING_CNT 512

@@ -255,7 +255,44 @@ def test_shng_shrink(tmp):
     pr = runpy.run_path(str(MACOS_REPO / 'image/packed_ramdisk.py'))
     for sz in (120 * MIB, 64 * (1 << 30), 256 * (1 << 30)):
         assert sh['empty_seed_hash'](sz).hex() == pr['logical_hash'](sz, []), f'seed hash mismatch at {sz}'
-    print('shng-shrink.py + PersistOverlay.h C++ verification: PASS')
+
+    # 7. Now expand the store image to 320 MiB and run `grow` (1 bitmap block -> 3 bitmap blocks!)
+    grow_part_bytes = 320 * MIB
+    with store_path.open('r+b') as f:
+        f.truncate(grow_part_bytes)
+    grow_logical = 300 * MIB
+    grow_pages = grow_logical // PAGE
+    subprocess.run([
+        sys.executable, str(ROOT / 'tools/shng-shrink.py'), 'grow', str(store_path),
+        '--new-size-mib', '300',
+        '--esp', str(esp),
+        '--journal', str(tmp / 'journal-grow'),
+        '--execute',
+        '--allow-small-test',
+    ], check=True)
+
+    # Verify all sentinel pages survived backward-sweep shift (delta = +2 bitmap blocks)
+    fd = os.open(store_path, os.O_RDONLY)
+    try:
+        info = sh['parse_store_header'](os.pread(fd, PAGE, 0))
+        assert info['pages'] == grow_pages
+        assert info['generation'] == 3
+        bm = bytearray(os.pread(fd, sh['bitmap_blocks'](grow_pages) * PAGE, PAGE))
+        view = sh['StoreView'](fd, info, bm)
+        for pg, expected in sentinels.items():
+            assert view.read_page(pg) == expected, f'sentinel page {pg} corrupted after grow!'
+        # Verify stale old backup GPT pages at end of 120 MiB were cleanly cleared
+        assert not sh['bit_get'](bm, new_pages - 1), 'stale old backup GPT bit not cleared!'
+    finally:
+        os.close(fd)
+
+    assert sh['inspect_boot_bin'](esp / 'EFI/DARWIN/BOOT.BIN')['logical_bytes'] == grow_logical
+    assert json.loads((esp / 'EFI/DARWIN/VERSION').read_text())['disk_bytes'] == grow_logical
+
+    # Verify grown store opens RESUMED with real macOS C++ driver PersistOverlay.h!
+    grow_seed_hex = sh['empty_seed_hash'](grow_logical).hex()
+    subprocess.run([str(verifier), str(store_path), str(grow_pages), grow_seed_hex], check=True)
+    print('shng-shrink.py shrink + grow + PersistOverlay.h C++ verification: PASS')
 
 
 def main():

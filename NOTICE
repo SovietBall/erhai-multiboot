@@ -31,3 +31,16 @@ Third-Party Components Built by `manager/ui/build.py`
 - **Noto Sans CJK SC** (reused at runtime from base installer image)
   https://github.com/notofonts/noto-cjk
   License: SIL Open Font License 1.1
+
+- **NTFS-3G (`libntfs-3g` & `mkntfs`)** (statically linked into `bin/erhai-ntfs` and `bin/mkntfs` via `manager/ntfs/build.py`)
+  https://github.com/tuxera/ntfs-3g
+  License: GNU General Public License v2 or later (GPL-2.0-or-later)
+  Corresponding helper source in this repository: `manager/ntfs/erhai-ntfs.c` (GPL-2.0-or-later)
+
+- **wimlib (`wimlib-imagex`)** (statically linked into `bin/wimlib-imagex` via `manager/windeploy/build.py`)
+  https://wimlib.net/
+  License: GNU General Public License v3 or later (GPL-3.0-or-later)
+
+- **7-Zip (`7zzs`)** (static Linux ARM64 binary bundled as `bin/7zzs` via `manager/windeploy/build.py`)
+  https://www.7-zip.org/
+  License: GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later) + unRAR restriction notice

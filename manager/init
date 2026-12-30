@@ -21,19 +21,9 @@ echo "  Waiting for internal storage and display..."
 echo "====================================================="
 . /etc/installer-board
 
-# Session idle timeout: keeps the tablet from sitting awake forever if left unattended.
+# No idle auto-reboot timer: MultiBoot Manager is an interactive boot/storage/USB tool
+# where long disk operations or USB transfers may run unattended without touch input.
 installer-mark
-(
-    while sleep 10; do
-        read -r up _ </proc/uptime; read -r last </run/installer-active || last=
-        [ -e /run/installer-hold ] || [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || break
-    done
-    sync
-    if [ -e /run/installer-host ] || ! pidof erhai-multiboot-ui >/dev/null; then
-        reboot-bootloader
-    fi
-    reboot -f
-) &
 
 # Feed the Gunyah watchdog when exposed.
 for wd in /sys/class/watchdog/watchdog*; do

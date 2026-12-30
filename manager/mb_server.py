@@ -11,6 +11,7 @@ Drives erhai-multiboot-ui over stdin/stdout JSON lines:
     default gateway so host PC internet/Clash routing is never disturbed)
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import lzma
@@ -30,6 +31,9 @@ ROOT = HERE.parent
 TOOLS = ROOT / 'tools'
 sys.path.insert(0, str(HERE))
 import usb_web  # noqa: E402
+import usb_block  # noqa: E402
+import part_mgr  # noqa: E402
+import win_deploy  # noqa: E402
 
 DISK = '/dev/disk/internal'
 ESP_MOUNT = '/run/mb-esp'
@@ -41,7 +45,7 @@ SLOTBOOT_REL = '/EFI/MultiBoot/slotboot.efi'
 MANIFEST_REL = 'EFI/MultiBoot/slots.json'
 PRIMARY_UEFI_BAK = f'{BACKUP_DIR}/primary-uefi.img'
 PICKER_MAX_OS = 4
-VERSION = '0.2.1'
+VERSION = '0.4.4'
 
 # Only macOS stays locked as the anchor OS so the boot menu can never become empty.
 LOCKED_IDS = frozenset(('macos',))
@@ -99,18 +103,24 @@ class MockEnv:
         self.esp_root = self.root / 'esp'
         self.boot_a = self.root / 'boot_a.img'
         self.web_port = 18080
+        self.helper_port = 0
+        self.nbd_port = 0
+        self.iscsi_port = 0
         self.bind_host = '127.0.0.1'
         self.is_device = False
+        self.esp_mounted = False
+        self._wifi = {'state': 'DISCONNECTED', 'ssid': '', 'ip': ''}
 
     def wait_storage(self):
         return True
 
     def mount_esp(self, write=False):
         self.esp_root.mkdir(parents=True, exist_ok=True)
+        self.esp_mounted = True
         return self.esp_root
 
     def umount_esp(self):
-        pass
+        self.esp_mounted = False
 
     def read_boot_a(self, dst):
         shutil.copyfile(self.boot_a, dst)
@@ -136,6 +146,26 @@ class MockEnv:
     def stop_usb_net(self):
         pass
 
+    def wifi_status(self):
+        return dict(self._wifi)
+
+    def wifi_scan(self):
+        return [
+            {'ssid': 'Home-5G', 'signal': 4, 'secure': True},
+            {'ssid': 'Phone-Hotspot', 'signal': 3, 'secure': True},
+            {'ssid': 'Guest-Open', 'signal': 2, 'secure': False},
+        ]
+
+    def wifi_connect(self, ssid, psk=''):
+        if not ssid:
+            raise RuntimeError('请选择 Wi-Fi 网络')
+        self._wifi = {'state': 'COMPLETED', 'ssid': ssid, 'ip': '192.168.1.88'}
+        return self.wifi_status()
+
+    def wifi_disconnect(self):
+        self._wifi = {'state': 'DISCONNECTED', 'ssid': '', 'ip': ''}
+        return self.wifi_status()
+
 
 class DeviceEnv:
     """Live tablet RAM environment."""
@@ -143,6 +173,9 @@ class DeviceEnv:
     def __init__(self):
         self.esp_root = Path(ESP_MOUNT)
         self.web_port = 80
+        self.helper_port = 80
+        self.nbd_port = usb_block.DEFAULT_NBD_PORT
+        self.iscsi_port = usb_block.DEFAULT_ISCSI_PORT
         self.bind_host = '0.0.0.0'
         self.is_device = True
         self._esp_dev = None
@@ -174,9 +207,6 @@ class DeviceEnv:
                 self._esp_dev = DISK + parts[0]
                 return self._esp_dev
         raise RuntimeError('macos_esp partition not found')
-
-    def wait_storage(self):
-        return True
 
     def mount_esp(self, write=False):
         if self._mounted:
@@ -292,6 +322,59 @@ class DeviceEnv:
         subprocess.run(['ip', 'link', 'set', 'usb0', 'down'], check=False)
         usb_web.set_usb_ncm_enabled(False)
 
+    def wifi_status(self):
+        if not shutil.which('erhai-net'):
+            return {'state': 'DISCONNECTED', 'ssid': '', 'ip': ''}
+        r = subprocess.run(['erhai-net', 'status'], capture_output=True, text=True, timeout=8)
+        if r.returncode == 0 and r.stdout.strip():
+            try:
+                d = json.loads(r.stdout.strip().splitlines()[-1])
+                return {'state': d.get('state') or 'DISCONNECTED', 'ssid': d.get('ssid') or '', 'ip': d.get('ip') or ''}
+            except Exception:
+                pass
+        return {'state': 'DISCONNECTED', 'ssid': '', 'ip': ''}
+
+    def wifi_scan(self):
+        if not shutil.which('erhai-net'):
+            return []
+        r = subprocess.run(['erhai-net', 'scan'], capture_output=True, text=True, timeout=25)
+        nets = []
+        for line in (r.stdout or '').splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                nets.append(json.loads(line))
+            except Exception:
+                pass
+        return nets
+
+    def wifi_connect(self, ssid, psk=''):
+        if not shutil.which('erhai-net'):
+            raise RuntimeError('当前系统未包含 Wi-Fi 工具 (erhai-net)')
+        cmd = ['erhai-net', 'connect', ssid]
+        if psk:
+            cmd.append(psk)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        st = self.wifi_status()
+        # Allow offline LAN/phone hotspots where DHCP gave an IP even if external DNS check returned 'dns'
+        if st.get('ip'):
+            return st
+        reason = (r.stderr or r.stdout or '').strip()
+        msg_map = {
+            'auth': 'Wi-Fi 密码错误或认证被拒绝',
+            'dhcp': '已连上热点但未获取到 IP 地址 (DHCP 失败)',
+            'timeout': '连接 Wi-Fi 超时，请重试',
+        }
+        raise RuntimeError(msg_map.get(reason, f'连接 Wi-Fi 失败：{reason or "未知错误"}'))
+
+    def wifi_disconnect(self):
+        if shutil.which('wpa_cli'):
+            subprocess.run(['wpa_cli', 'disconnect'], capture_output=True)
+        else:
+            subprocess.run(['pkill', '-x', 'wpa_supplicant'], capture_output=True)
+        return self.wifi_status()
+
 
 class MultiBootBackend:
     def __init__(self, env, ui_out=sys.stdout):
@@ -306,8 +389,44 @@ class MultiBootBackend:
         self.saved_tag = ''
         self.web = None
         self.web_url = ''
+        self.wifi_url = ''
+        self.web_volumes = []
+        self._web_mounts = []
+        self.usb_export = None
+        self.usb_helper_web = None
+        self._export_unmounted_esp = False
+        self.wifi_networks = []
+        self.wifi_status = {'state': 'DISCONNECTED', 'ssid': '', 'ip': ''}
+        self.wifi_busy = False
+        self.wifi_busy_msg = ''
         self.work = Path(tempfile.mkdtemp(prefix='erhai-mb-'))
         self.esp = None
+        self.part_mgr = None
+        self._busy_thread = None
+        self._busy_lock = threading.Lock()
+        self.busy_title = ''
+        self.busy_pct = 0
+        self.busy_msg = ''
+        # Automated Windows 11 ARM64 Deployment Wizard state
+        self.wd_cands = None
+        self.wd_esp_num = 0
+        self.wd_win_num = 0
+        self.wd_src_num = 0
+        self.wd_isos = []
+        self.wd_zips = []
+        self.wd_iso_path = ''
+        self.wd_zip_path = ''
+        self.wd_editions = []
+        self.wd_edition_index = 1
+        self.wd_iso_meta = None
+        self.wd_iso_err = ''
+        self.wd_uefi_file = ''
+        self.wd_format_win = True
+        self.wd_inject_drivers = True
+        self.wd_bypass_nro = True
+        self.wd_desktop_tools = True
+        self.wd_auto_cleanup = False
+        self.wd_done = None
 
     def startup(self):
         self.send({'screen': 'splash', 'version': VERSION, 'status': '正在等待内部存储就绪…'})
@@ -318,8 +437,15 @@ class MultiBootBackend:
             (self.esp / rel).mkdir(parents=True, exist_ok=True)
         self.send({'screen': 'splash', 'version': VERSION, 'status': '正在检查 boot_a 引导与备份…'})
         self._ensure_initial_backups()
+        disk_ops = part_mgr.DeviceDiskOps(self.env, DISK) if self.env.is_device else part_mgr.MockDiskOps(self.env.root)
+        self.part_mgr = part_mgr.PartitionManager(disk_ops, self.esp, TOOLS)
 
     def close(self):
+        if self.usb_export is not None:
+            try:
+                self.stop_usb_export(force=True)
+            except Exception:
+                pass
         self.stop_web()
         self.env.umount_esp()
         shutil.rmtree(self.work, ignore_errors=True)
@@ -633,12 +759,33 @@ class MultiBootBackend:
         return builtins, slot_files, efi_files
 
     def emit_state(self):
+        bat, chg = self.env.power()
+        # While USB block export is active (especially if macos_esp is exported & unmounted),
+        # NEVER touch macos_esp from the tablet side! Emit a clean locked usb_export frame.
+        if self.usb_export is not None:
+            ux = self.usb_export.status()
+            if self.usb_helper_web is not None:
+                hp = self.usb_helper_web.port
+                ip = ux.get('portal_ip') or usb_web.SERVER_IP
+                ux['helper_url'] = f'http://{ip}' if hp == 80 else f'http://{ip}:{hp}'
+                wip = self.wifi_status.get('ip') or ''
+                ux['wifi_helper_url'] = (f'http://{wip}' if hp == 80 else f'http://{wip}:{hp}') if wip else ''
+            self.send({
+                'screen': 'usb_export',
+                'version': VERSION,
+                'battery': bat,
+                'charging': chg,
+                'usb_export': ux,
+                'notice': self.notice,
+                'error': self.error,
+            })
+            return
+
         manifest = self.read_manifest()
         boot_info = self.inspect_boot_a(manifest)
         menu = self.read_menu_state(manifest, boot_info)
         builtins, slot_files, efi_files = self.scan_manage_items(menu, manifest)
-        bat, chg = self.env.power()
-        self.send({
+        payload = {
             'screen': self.screen,
             'version': VERSION,
             'battery': bat,
@@ -656,11 +803,310 @@ class MultiBootBackend:
             'self_install': self.self_install_status(),
             'web_active': self.web is not None,
             'web_url': self.web_url,
+            'wifi_url': self.wifi_url,
+            'web_volumes': [
+                {'id': v['id'], 'label': v['label'], 'fs': v['fs'], 'size_str': v.get('size_str', '')}
+                for v in self.web_volumes
+            ],
             'web_uploads': self.web.uploads if self.web else 0,
             'web_last': self.web.last_file if self.web else '',
+            'wifi_status': self.wifi_status,
+            'wifi_networks': self.wifi_networks,
+            'wifi_busy': self.wifi_busy,
+            'wifi_busy_msg': self.wifi_busy_msg,
             'notice': self.notice,
             'error': self.error,
-        })
+        }
+        if self.screen == 'partitions' and self.part_mgr is not None:
+            try:
+                payload['storage'] = self.part_mgr.inspect()
+            except Exception as exc:
+                payload['storage'] = {'disk_str': '?', 'bars': [], 'items': [], 'error': str(exc)}
+        elif self.screen == 'windeploy':
+            payload['windeploy'] = self._build_windeploy_payload(slot_files)
+        elif self.screen == 'part_busy':
+            payload['busy_title'] = self.busy_title
+            payload['busy_pct'] = self.busy_pct
+            payload['busy_msg'] = self.busy_msg
+        self.send(payload)
+
+    def _run_storage_job(self, title, fn, return_screen='partitions'):
+        """Run a long storage/SHNGDATA/deploy job in a background thread while streaming part_busy frames."""
+        with self._busy_lock:
+            if self._busy_thread and self._busy_thread.is_alive():
+                return
+            self.screen = 'part_busy'
+            self.busy_title = title
+            self.busy_pct = 0
+            self.busy_msg = '正在准备…'
+            self.notice = ''
+            self.error = ''
+            self.emit_state()
+
+            def progress(pct, msg):
+                self.touch_activity()
+                self.busy_pct = int(pct)
+                self.busy_msg = msg
+                self.send({
+                    'screen': 'part_busy',
+                    'version': VERSION,
+                    'busy_title': self.busy_title,
+                    'busy_pct': self.busy_pct,
+                    'busy_msg': self.busy_msg,
+                })
+
+            def worker():
+                try:
+                    msg = fn(progress)
+                    self.notice = msg
+                    self.error = ''
+                except Exception as exc:
+                    self.error = str(exc)
+                    self.notice = ''
+                finally:
+                    self.screen = return_screen
+                    self.emit_state()
+
+            self._busy_thread = threading.Thread(target=worker, daemon=True)
+            self._busy_thread.start()
+
+    @contextlib.contextmanager
+    def _open_part_fs(self, part):
+        """Open a tail partition as PosixPartFs or userspace NtfsPartFs, unmounting cleanly on exit."""
+        fs_type = (part.get('fs') or '').upper()
+        if not self.env.is_device:
+            mdir = self.env.root / f'mock_fs_part{part["number"]}'
+            mdir.mkdir(parents=True, exist_ok=True)
+            yield win_deploy.PosixPartFs(mdir)
+            return
+        dev = part['dev']
+        if fs_type == 'NTFS':
+            subprocess.run(['blockdev', '--setrw', DISK], check=False)
+            subprocess.run(['blockdev', '--setrw', dev], check=False)
+            yield win_deploy.NtfsPartFs(dev, erhai_ntfs_bin=self.find_erhai_ntfs())
+            subprocess.run(['sync'], check=False)
+            return
+        mnt = Path(f'/run/mb-wd-{part["number"]}')
+        mnt.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['umount', str(mnt)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(['blockdev', '--setrw', DISK], check=False)
+        subprocess.run(['blockdev', '--setrw', dev], check=False)
+        if fs_type == 'FAT32':
+            cmd = ['mount', '-t', 'vfat', '-o', 'rw,utf8', dev, str(mnt)]
+        elif fs_type == 'EXT4':
+            cmd = ['mount', '-t', 'ext4', '-o', 'rw', dev, str(mnt)]
+        else:
+            raise RuntimeError(f'分区 #{part["number"]} ({fs_type}) 不支持读写挂载')
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f'挂载分区 #{part["number"]} 失败：{(r.stderr or r.stdout).strip()}')
+        try:
+            yield win_deploy.PosixPartFs(mnt)
+        finally:
+            subprocess.run(['sync'], check=False)
+            subprocess.run(['umount', str(mnt)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    def _wd_refresh(self, rescan_files=True, reinspect_iso=True):
+        cands = self.part_mgr.deploy_tail_candidates()
+        self.wd_cands = cands
+        esp_parts = cands['esp_parts']
+        win_parts = cands['win_parts']
+        src_parts = cands['src_parts']
+
+        if not any(p['number'] == self.wd_esp_num for p in esp_parts):
+            pref = next((p for p in esp_parts if 'esp' in p['name'].lower()), None)
+            self.wd_esp_num = (pref or esp_parts[0])['number'] if esp_parts else 0
+        if not any(p['number'] == self.wd_win_num for p in win_parts):
+            pref = next((p for p in win_parts if 'win' in p['name'].lower()), None)
+            self.wd_win_num = (pref or win_parts[0])['number'] if win_parts else 0
+        if not any(p['number'] == self.wd_src_num for p in src_parts) or (
+            self.wd_src_num == self.wd_win_num and any(p['number'] != self.wd_win_num for p in src_parts)
+        ):
+            other = [p for p in src_parts if p['number'] != self.wd_win_num]
+            self.wd_src_num = other[0]['number'] if other else (src_parts[0]['number'] if src_parts else 0)
+
+        src_part = next((p for p in src_parts if p['number'] == self.wd_src_num), None)
+        if rescan_files:
+            self.wd_isos = []
+            self.wd_zips = []
+            self.wd_iso_err = ''
+            if src_part:
+                try:
+                    with self._open_part_fs(src_part) as sfs:
+                        found = win_deploy.scan_deploy_sources(sfs)
+                    self.wd_isos = found['isos']
+                    self.wd_zips = found['zips']
+                except Exception as exc:
+                    self.wd_iso_err = f'扫描暂存分区失败：{exc}'
+            if not any(x['path'] == self.wd_iso_path for x in self.wd_isos):
+                self.wd_iso_path = self.wd_isos[0]['path'] if self.wd_isos else ''
+            if self.wd_zip_path and not any(x['path'] == self.wd_zip_path for x in self.wd_zips):
+                self.wd_zip_path = ''
+            if not self.wd_zip_path and self.wd_zips:
+                pref_z = next(
+                    (z for z in self.wd_zips if any(k in z['name'].lower() for k in ('erhai', 'woa', 'driver'))),
+                    self.wd_zips[0],
+                )
+                self.wd_zip_path = pref_z['path']
+
+        if reinspect_iso:
+            self.wd_editions = []
+            self.wd_iso_meta = None
+            if src_part and self.wd_iso_path:
+                self.wd_iso_err = ''
+                try:
+                    with self._open_part_fs(src_part) as sfs:
+                        meta = win_deploy.inspect_iso_windows(sfs, self.wd_iso_path)
+                    self.wd_iso_meta = meta
+                    self.wd_editions = meta['editions']
+                    if not any(e['index'] == self.wd_edition_index for e in self.wd_editions):
+                        self.wd_edition_index = self.wd_editions[0]['index'] if self.wd_editions else 1
+                except Exception as exc:
+                    self.wd_iso_err = str(exc)
+
+    def _build_windeploy_payload(self, slot_files):
+        cands = self.wd_cands or {'disk_guid': '', 'esp_parts': [], 'win_parts': [], 'src_parts': [], 'tail_parts': []}
+        same_stage = bool(self.wd_src_num and self.wd_src_num == self.wd_win_num)
+        ready = bool(
+            self.wd_esp_num and self.wd_win_num and self.wd_src_num
+            and not same_stage
+            and self.wd_iso_path and self.wd_iso_meta and not self.wd_iso_err
+        )
+        # Format ISO/ZIP sizes for crisp display
+        isos_ui = [{**x, 'size_str': part_mgr.fmt_cap(x['size'])} for x in self.wd_isos]
+        zips_ui = [{**x, 'size_str': part_mgr.fmt_cap(x['size'])} for x in self.wd_zips]
+        return {
+            'disk_guid': cands.get('disk_guid', ''),
+            'esp_parts': cands.get('esp_parts', []),
+            'win_parts': cands.get('win_parts', []),
+            'src_parts': cands.get('src_parts', []),
+            'esp_num': self.wd_esp_num,
+            'win_num': self.wd_win_num,
+            'src_num': self.wd_src_num,
+            'same_stage': same_stage,
+            'isos': isos_ui,
+            'zips': zips_ui,
+            'iso_path': self.wd_iso_path,
+            'zip_path': self.wd_zip_path,
+            'editions': self.wd_editions,
+            'edition_index': self.wd_edition_index,
+            'iso_err': self.wd_iso_err,
+            'iso_install_name': (self.wd_iso_meta or {}).get('install_name', ''),
+            'iso_install_str': part_mgr.fmt_cap((self.wd_iso_meta or {}).get('install_size', 0)) if self.wd_iso_meta else '',
+            'uefi_files': [{'name': s['name'], 'path': s['path'], 'in_menu': s['in_menu'], 'slot': s['slot']} for s in slot_files],
+            'uefi_file': self.wd_uefi_file,
+            'format_win': bool(self.wd_format_win and not same_stage),
+            'inject_drivers': self.wd_inject_drivers,
+            'bypass_nro': self.wd_bypass_nro,
+            'desktop_tools': self.wd_desktop_tools,
+            'auto_cleanup': self.wd_auto_cleanup,
+            'ready': ready,
+            'done': self.wd_done,
+        }
+
+    def _run_windeploy_job(self):
+        cands = self.part_mgr.deploy_tail_candidates()
+        disk_guid = cands['disk_guid']
+        if not disk_guid:
+            raise RuntimeError('未能读取内部存储 GPT Disk GUID')
+        esp_part = next((p for p in cands['esp_parts'] if p['number'] == self.wd_esp_num), None)
+        win_part = next((p for p in cands['win_parts'] if p['number'] == self.wd_win_num), None)
+        src_part = next((p for p in cands['src_parts'] if p['number'] == self.wd_src_num), None)
+        if not esp_part or not win_part or not src_part:
+            raise ValueError('请先选择有效的目标 ESP (FAT32)、Windows (NTFS) 与安装包所在分区（均须位于 macOS 之后）')
+        if src_part['number'] == win_part['number']:
+            raise ValueError('免 WinPE 直写模式要求「安装包分区」与「目标 Windows 分区」分开（三分区模式），请先选择独立的第三分区存放 ISO')
+        if not win_part.get('unique_guid'):
+            raise RuntimeError(f'目标 Windows 分区 #{win_part["number"]} 缺少 GPT Partition Unique GUID')
+        if not self.wd_iso_path:
+            raise ValueError('请先选择 Windows 11 ARM64 ISO 镜像文件')
+
+        iso_path = self.wd_iso_path
+        zip_path = self.wd_zip_path if self.wd_inject_drivers else ''
+        edition_index = int(self.wd_edition_index or 1)
+        fmt_win = bool(self.wd_format_win)
+        inject_drv = bool(self.wd_inject_drivers and zip_path)
+        bypass_nro = bool(self.wd_bypass_nro)
+        desktop_tools = bool(self.wd_desktop_tools)
+        uefi_file = self.wd_uefi_file
+
+        def _job(cb):
+            fmt_cb = None
+            if fmt_win and self.env.is_device:
+                fmt_cb = lambda: self.part_mgr.ops.format_partition(win_part['number'], 'ntfs', label='Windows')
+
+            with self._open_part_fs(esp_part) as esp_fs:
+                # Clean any stale WinPE staging files from earlier tests on target ESP
+                if isinstance(esp_fs, win_deploy.PosixPartFs):
+                    for stale in list(esp_fs.root.glob('_erhai_esp_*.tag')):
+                        stale.unlink(missing_ok=True)
+                    (esp_fs.root / 'boot/boot.sdi').unlink(missing_ok=True)
+                with self._open_part_fs(src_part) as src_fs:
+                    with self._open_part_fs(win_part) as win_fs:
+                        win_target = win_part['dev'] if self.env.is_device else str(win_fs.root)
+                        res = win_deploy.deploy_windows_direct(
+                            disk_guid=disk_guid,
+                            esp_fs=esp_fs, esp_part=esp_part,
+                            win_target=win_target,
+                            win_fs=win_fs, win_part=win_part,
+                            src_fs=src_fs, src_part=src_part,
+                            iso_path=iso_path,
+                            edition_index=edition_index,
+                            driver_zip_path=zip_path,
+                            format_win_cb=fmt_cb,
+                            inject_drivers=inject_drv,
+                            bypass_nro=bypass_nro,
+                            desktop_tools=desktop_tools,
+                            progress_cb=cb,
+                        )
+
+            uefi_wired = ''
+            if uefi_file:
+                img_path = self.esp / uefi_file.lstrip('/')
+                if img_path.is_file():
+                    cb(97, f'正在将 WoA UEFI ({img_path.name}) 写入 boot_a 并添加启动项...')
+                    manifest = self.read_manifest()
+                    slots_map = manifest.setdefault('slots', {})
+                    chosen_slot = None
+                    for k, info in slots_map.items():
+                        if info.get('file') == uefi_file:
+                            chosen_slot = int(k)
+                            break
+                    if chosen_slot is None:
+                        for cand_s in range(4):
+                            if str(cand_s) not in slots_map:
+                                chosen_slot = cand_s
+                                break
+                    if chosen_slot is None:
+                        chosen_slot = 0
+                    self.repack_boot_a({chosen_slot: img_path})
+                    self.ensure_slotboot_efi()
+                    cfg = self.config_path()
+                    text = cfg.read_text(encoding='utf-8')
+                    entry = self.menu_ctl['render_entry']([
+                        ('id', 'windows'), ('title', 'Windows 11'), ('type', 'efi'),
+                        ('path', SLOTBOOT_REL), ('args', f'slot={chosen_slot}'),
+                    ])
+                    updated = self.menu_ctl['upsert_entry'](text, 'windows', entry)
+                    self.menu_ctl['write_atomic'](cfg, updated)
+                    slots_map[str(chosen_slot)] = {'id': 'windows', 'title': 'Windows 11', 'file': uefi_file}
+                    self.save_manifest(manifest)
+                    uefi_wired = f'已自动写入槽位 {chosen_slot} 并添加「Windows 11」启动项'
+
+            cb(100, 'Windows 11 直写部署全部完成！')
+            self.wd_done = {
+                'esp': f'#{esp_part["number"]} {esp_part["name"]}',
+                'win': f'#{win_part["number"]} {win_part["name"]}',
+                'src': f'#{src_part["number"]} {src_part["name"]}',
+                'iso': Path(iso_path).name,
+                'edition_index': edition_index,
+                'inf_count': res['inf_count'],
+                'cer_count': res['cer_count'],
+                'uefi_wired': uefi_wired,
+            }
+            return 'Windows 11 ARM64 已直接写入目标分区（免 WinPE）！重启并在开机菜单选 Windows 11 即可自动安装驱动并进入 OOBE。'
+
+        self._run_storage_job('正在直写部署 Windows 11 ARM64', _job, return_screen='windeploy')
 
     def repack_boot_a(self, slot_updates, remove_slots=()):
         """Repack boot_a with updated extra slots, verify SHA-256 read-back, and mark A-slot successful."""
@@ -796,27 +1242,159 @@ class MultiBootBackend:
             manifest.get('slots', {}).pop(str(slot), None)
             self.save_manifest(manifest)
 
+    def find_erhai_ntfs(self):
+        for p in (
+            Path('/bin/erhai-ntfs'),
+            ROOT / 'out/ntfs/host/erhai-ntfs',
+            ROOT / 'out/ntfs/erhai-ntfs',
+        ):
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+        return None
+
     def start_web(self):
         if self.web is not None:
             return
+        self.wifi_status = self.env.wifi_status()
         if self.env.is_device:
             ok, url = self.env.start_usb_net()
             self.web_url = url or 'http://172.16.42.1'
         else:
             self.web_url = f'http://{self.env.bind_host}:{self.env.web_port}'
+        ntfs_bin = self.find_erhai_ntfs()
+        if self.part_mgr is not None:
+            vols, mounts = self.part_mgr.mount_web_volumes(self.esp, ntfs_bin=ntfs_bin)
+        else:
+            vols, mounts = None, []
+        self.web_volumes = vols or []
+        self._web_mounts = mounts
         self.web = usb_web.EspWebServer(
             self.esp, port=self.env.web_port, bind_host=self.env.bind_host,
             on_change=lambda _msg: self.emit_state(),
+            volumes=vols,
         )
         self.web.start()
+        if not self.env.is_device:
+            self.web_url = f'http://{self.env.bind_host}:{self.web.port}'
+        wip = self.wifi_status.get('ip') or ''
+        self.wifi_url = (f'http://{wip}' if self.web.port == 80 else f'http://{wip}:{self.web.port}') if wip else ''
 
     def stop_web(self):
         if self.web:
             self.web.stop()
             self.web = None
+        if self._web_mounts and self.part_mgr is not None:
+            self.part_mgr.unmount_web_volumes(self._web_mounts)
+            self._web_mounts = []
+        self.web_volumes = []
         if self.env.is_device:
             self.env.stop_usb_net()
         self.web_url = ''
+        self.wifi_url = ''
+
+    def start_usb_export(self, numbers):
+        if self.usb_export is not None:
+            return
+        self.stop_web()
+        self.wifi_status = self.env.wifi_status()
+        exports, includes_esp = self.part_mgr.resolve_export_partitions(numbers)
+        if includes_esp:
+            self.env.umount_esp()
+            self._export_unmounted_esp = True
+        try:
+            portal_ip = usb_web.SERVER_IP if self.env.is_device else self.env.bind_host
+            srv = usb_block.UsbBlockExport(
+                exports,
+                bind_host=self.env.bind_host,
+                portal_ip=portal_ip,
+                nbd_port=self.env.nbd_port,
+                iscsi_port=self.env.iscsi_port,
+                on_change=self.emit_state,
+            )
+            srv.start()
+            helper = usb_web.UsbExportHelperWebServer(
+                srv.status, port=self.env.helper_port, bind_host=self.env.bind_host,
+            )
+            try:
+                helper.start()
+            except OSError:
+                helper = None
+            if self.env.is_device:
+                Path('/run/installer-hold').touch(exist_ok=True)
+                self.env.start_usb_net()
+            self.usb_export = srv
+            self.usb_helper_web = helper
+            self.screen = 'usb_export'
+        except Exception:
+            if self._export_unmounted_esp:
+                if hasattr(self.env, '_esp_checked'):
+                    self.env._esp_checked = False
+                self.env.mount_esp(write=True)
+                self._export_unmounted_esp = False
+            raise
+
+    def stop_usb_export(self, force=False):
+        if self.usb_export is None:
+            return
+        if self.usb_export.active_clients > 0 and not force:
+            raise RuntimeError('电脑仍有活跃挂载连接，请先在电脑端安全弹出并断开连接后再结束！')
+        if self.usb_helper_web is not None:
+            self.usb_helper_web.stop()
+            self.usb_helper_web = None
+        srv = self.usb_export
+        srv.stop(force=force)
+        self.usb_export = None
+        if self.env.is_device:
+            self.env.stop_usb_net()
+            Path('/run/installer-hold').unlink(missing_ok=True)
+        if self._export_unmounted_esp:
+            if hasattr(self.env, '_esp_checked'):
+                self.env._esp_checked = False
+            self.env.mount_esp(write=True)
+            self._export_unmounted_esp = False
+        self.screen = 'partitions'
+
+    def _run_wifi_scan(self):
+        if self.wifi_busy:
+            return
+        self.wifi_busy = True
+        self.wifi_busy_msg = '正在扫描附近 Wi-Fi 热点…'
+        self.emit_state()
+
+        def worker():
+            try:
+                self.wifi_status = self.env.wifi_status()
+                self.wifi_networks = self.env.wifi_scan()
+            except Exception as exc:
+                self.error = f'扫描 Wi-Fi 失败：{exc}'
+            finally:
+                self.wifi_busy = False
+                self.wifi_busy_msg = ''
+                self.emit_state()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _run_wifi_connect(self, ssid, psk):
+        if self.wifi_busy:
+            return
+        self.wifi_busy = True
+        self.wifi_busy_msg = f'正在连接 {ssid} …'
+        self.emit_state()
+
+        def worker():
+            try:
+                self.wifi_status = self.env.wifi_connect(ssid, psk)
+                self.notice = f'已连接 Wi-Fi：{self.wifi_status.get("ssid")}（{self.wifi_status.get("ip")}）'
+                self.error = ''
+            except Exception as exc:
+                self.error = str(exc)
+                self.notice = ''
+            finally:
+                self.wifi_busy = False
+                self.wifi_busy_msg = ''
+                self.emit_state()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def handle(self, msg):
         self.touch_activity()
@@ -825,13 +1403,154 @@ class MultiBootBackend:
         self.saved_tag = ''
         action = msg.get('action', '')
         try:
+            # Hard exit lock: while ANY partition is exported to PC over USB,
+            # refuse ALL navigation, disk edits, and power actions until unmounted & stopped!
+            if self.usb_export is not None:
+                if action == 'usb_export_stop':
+                    force = bool(msg.get('force', False))
+                    self.stop_usb_export(force=force)
+                    self.notice = '已安全结束 USB 磁盘挂载并释放 USB 网卡' if not force else '已强制断开 USB 磁盘挂载并同步缓存'
+                elif action == 'usb_export_refresh':
+                    pass
+                else:
+                    self.error = '当前有分区正在通过 USB 挂载给电脑！请先在电脑端断开连接并点击「结束 USB 挂载」，才可以退出。'
+                self.emit_state()
+                return True
+
             if action in ('refresh', 'home'):
                 self.screen = 'home'
+            elif action in ('usb_export_stop', 'usb_export_refresh'):
+                # Idempotent guard if a duplicate stop tap arrives right after export closed
+                self.screen = 'partitions'
             elif action in ('open_manage', 'open_add'):
                 self.screen = 'manage'
+            elif action == 'open_partitions':
+                self.screen = 'partitions'
+            elif action == 'open_windeploy':
+                self.stop_web()
+                self.wd_done = None
+                self._wd_refresh(rescan_files=True, reinspect_iso=True)
+                # Auto-suggest WoA UEFI .img only if none is already in the boot menu
+                manifest = self.read_manifest()
+                boot_info = self.inspect_boot_a(manifest)
+                menu = self.read_menu_state(manifest, boot_info)
+                _, slot_files, _ = self.scan_manage_items(menu, manifest)
+                if not any(s['in_menu'] for s in slot_files):
+                    woa_cand = next((s['path'] for s in slot_files if any(k in s['name'].lower() for k in ('woa', 'uefi', 'erhai'))), '')
+                    self.wd_uefi_file = woa_cand
+                else:
+                    self.wd_uefi_file = ''
+                self.screen = 'windeploy'
+            elif action == 'windeploy_rescan':
+                self.wd_done = None
+                self._wd_refresh(rescan_files=True, reinspect_iso=True)
+                self.notice = '已重新扫描尾部分区与镜像文件'
+            elif action == 'windeploy_select':
+                self.wd_done = None
+                old_src = self.wd_src_num
+                old_iso = self.wd_iso_path
+                if 'esp_num' in msg:
+                    self.wd_esp_num = int(msg['esp_num'])
+                if 'win_num' in msg:
+                    self.wd_win_num = int(msg['win_num'])
+                if 'src_num' in msg:
+                    self.wd_src_num = int(msg['src_num'])
+                if 'iso_path' in msg:
+                    self.wd_iso_path = (msg.get('iso_path') or '').strip()
+                if 'zip_path' in msg:
+                    self.wd_zip_path = (msg.get('zip_path') or '').strip()
+                if 'edition_index' in msg:
+                    self.wd_edition_index = int(msg['edition_index'])
+                if 'uefi_file' in msg:
+                    self.wd_uefi_file = (msg.get('uefi_file') or '').strip()
+                if 'format_win' in msg:
+                    self.wd_format_win = bool(msg['format_win'])
+                if 'inject_drivers' in msg:
+                    self.wd_inject_drivers = bool(msg['inject_drivers'])
+                if 'bypass_nro' in msg:
+                    self.wd_bypass_nro = bool(msg['bypass_nro'])
+                if 'desktop_tools' in msg:
+                    self.wd_desktop_tools = bool(msg['desktop_tools'])
+                if 'auto_cleanup' in msg:
+                    self.wd_auto_cleanup = bool(msg['auto_cleanup'])
+                rescan = (self.wd_src_num != old_src)
+                reinspect = rescan or (self.wd_iso_path != old_iso)
+                if rescan or reinspect:
+                    self._wd_refresh(rescan_files=rescan, reinspect_iso=reinspect)
+            elif action == 'windeploy_start':
+                self._run_windeploy_job()
+                return True
+            elif action == 'part_rename':
+                num = int(msg['number'])
+                new_name = (msg.get('name') or '').strip()
+                clean = self.part_mgr.rename_tail_partition(num, new_name)
+                self.notice = f'已将尾部分区 #{num} 重命名为 {clean}'
+            elif action == 'usb_export_start':
+                nums = msg.get('numbers') or []
+                self.start_usb_export(nums)
+                self.notice = f'已通过 USB 暴露 {len(self.usb_export.exports_meta)} 个分区（NBD + iSCSI），请在电脑端连接'
+            elif action == 'part_delete':
+                num = int(msg['number'])
+                name = self.part_mgr.delete_tail_partition(num)
+                self.notice = f'已删除尾部分区 #{num} ({name})，空间已释放'
+            elif action == 'part_format':
+                num = int(msg['number'])
+                fs_kind = msg['fs']
+                label = (msg.get('label') or '').strip()
+                def _job_fmt(cb):
+                    cb(25, f'正在格式化分区 #{num} ({fs_kind})…')
+                    name = self.part_mgr.format_tail_partition(num, fs_kind, label=label)
+                    cb(100, '格式化完成')
+                    return f'已格式化尾部分区 #{num} ({name})'
+                self._run_storage_job(f'正在格式化分区 #{num}', _job_fmt)
+                return True
+            elif action == 'part_create':
+                first_lba = int(msg['first_lba'])
+                size_mib = int(msg.get('size_mib', 0))
+                name = (msg.get('name') or '').strip()
+                fs_kind = msg.get('fs', 'fat32')
+                def _job_new(cb):
+                    cb(25, f'正在创建并格式化分区 {name}…')
+                    num, cname, sz = self.part_mgr.create_tail_partition(first_lba, size_mib, name, fs_kind)
+                    cb(100, '创建完成')
+                    return f'已新建分区 #{num} {cname} ({part_mgr.fmt_cap(sz)})'
+                self._run_storage_job(f'正在创建分区 {name}', _job_new)
+                return True
+            elif action == 'shng_shrink':
+                new_mib = int(msg['new_size_mib'])
+                def _job_shrink(cb):
+                    plan = self.part_mgr.shrink_macos(new_mib, progress_cb=cb)
+                    return f'SHNGDATA 已无损缩容至 {plan["new_part_bytes"] / part_mgr.GIB:.1f} GiB，尾部空闲空间已释放！'
+                self._run_storage_job('正在无损缩容 macOS (SHNGDATA)', _job_shrink)
+                return True
+            elif action == 'shng_grow':
+                target_mib = int(msg.get('target_part_mib', 0))
+                def _job_grow(cb):
+                    plan = self.part_mgr.grow_macos(target_part_mib=target_mib or None, progress_cb=cb)
+                    gib = plan['new_logical'] / part_mgr.GIB
+                    return f'SHNGDATA 已扩容至 {gib:.1f} GiB！进入 macOS 后执行 sudo diskutil apfs resizeContainer disk2s2 0 即可吃满！'
+                self._run_storage_job('正在无损扩容 macOS (SHNGDATA)', _job_grow)
+                return True
             elif action == 'open_web':
                 self.start_web()
                 self.screen = 'web'
+            elif action == 'open_wifi':
+                self.stop_web()
+                self.screen = 'wifi'
+                self.wifi_status = self.env.wifi_status()
+                self._run_wifi_scan()
+                return True
+            elif action == 'wifi_scan':
+                self._run_wifi_scan()
+                return True
+            elif action == 'wifi_connect':
+                ssid = (msg.get('ssid') or '').strip()
+                psk = msg.get('psk') or ''
+                self._run_wifi_connect(ssid, psk)
+                return True
+            elif action == 'wifi_disconnect':
+                self.wifi_status = self.env.wifi_disconnect()
+                self.notice = '已断开 Wi-Fi 连接'
             elif action == 'close_web':
                 self.stop_web()
                 self.screen = 'home'
